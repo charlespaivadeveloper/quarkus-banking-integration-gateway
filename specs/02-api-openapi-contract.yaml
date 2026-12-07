@@ -1,0 +1,257 @@
+openapi: 3.0.3
+info:
+  title: Banking Integration Gateway API
+  version: 1.0.0
+  description: Contrato canonico deterministico entre Core Bancario (JSON) e Gateway de Integracao Quarkus.
+servers:
+  - url: http://localhost:8080
+    description: Ambiente Local Quarkus
+security:
+  - ApiKeyAuth: []
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    AccountPayload:
+      type: object
+      required: [ispb, branch, accountNumber]
+      properties:
+        ispb:
+          type: string
+          pattern: '^\d{8}$'
+          example: '00000000'
+        branch:
+          type: string
+          pattern: '^\d{4}$'
+          example: '0001'
+        accountNumber:
+          type: string
+          pattern: '^\d{5,12}$'
+          example: '1234567'
+    CreateSettlementRequest:
+      type: object
+      required: [externalReference, debtor, creditor, amount, currency, settlementDate]
+      properties:
+        externalReference:
+          type: string
+          maxLength: 64
+          example: 'CORE-TX-2026-0001'
+        debtor:
+          $ref: '#/components/schemas/AccountPayload'
+        creditor:
+          $ref: '#/components/schemas/AccountPayload'
+        amount:
+          type: number
+          format: decimal
+          minimum: 0.01
+          example: 1500.00
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: 'BRL'
+        settlementDate:
+          type: string
+          format: date
+          example: '2026-12-07'
+    SettlementResponse:
+      type: object
+      required:
+        - id
+        - idempotencyKey
+        - externalReference
+        - status
+        - amount
+        - currency
+        - settlementDate
+        - correlationId
+        - idempotentReplay
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        idempotencyKey:
+          type: string
+        externalReference:
+          type: string
+        status:
+          type: string
+          enum: [RECEIVED, SENT_TO_CLEARING, SETTLED, REJECTED, INTEGRATION_ERROR]
+        clearingProtocol:
+          type: string
+          nullable: true
+        clearingReasonCode:
+          type: string
+          nullable: true
+        clearingMessage:
+          type: string
+          nullable: true
+        amount:
+          type: number
+        currency:
+          type: string
+        settlementDate:
+          type: string
+          format: date
+        correlationId:
+          type: string
+        idempotentReplay:
+          type: boolean
+        generatedIso20022Xml:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    ReconciliationDivergence:
+      type: object
+      required: [externalReference, settlementDate, currentStatus, divergenceType]
+      properties:
+        externalReference:
+          type: string
+        settlementDate:
+          type: string
+          format: date
+        expectedAmount:
+          type: number
+          nullable: true
+        processedAmount:
+          type: number
+          nullable: true
+        currentStatus:
+          type: string
+        divergenceType:
+          type: string
+          enum:
+            - NOT_RECEIVED_FROM_CORE
+            - UNEXPECTED_TRANSACTION
+            - FAILED_OR_PENDING_SETTLEMENT
+            - AMOUNT_MISMATCH
+    ProblemDetails:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        correlationId:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        violations:
+          type: array
+          items:
+            type: string
+paths:
+  /api/v1/settlements:
+    post:
+      summary: Submete ordem de liquidacao financeira
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Correlation-Id
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSettlementRequest'
+      responses:
+        '201':
+          description: Liquidacao processada com sucesso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResponse'
+        '200':
+          description: Replay idempotente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResponse'
+        '400':
+          description: Erro de validacao de contrato
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Nao autorizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Regra de negocio violada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+  /api/v1/settlements/{id}:
+    get:
+      summary: Consulta liquidacao por UUID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Registro encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementResponse'
+        '404':
+          description: Nao encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+  /api/v1/reconciliation/divergences:
+    get:
+      summary: Lista divergencias de conciliacao no Oracle
+      parameters:
+        - name: date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        '200':
+          description: Lista de divergencias
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ReconciliationDivergence'

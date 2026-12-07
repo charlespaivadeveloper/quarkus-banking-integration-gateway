@@ -1,0 +1,335 @@
+{
+  "info": {
+    "_postman_id": "a1b2c3d4-0002-4000-8000-000000000002",
+    "name": "Quarkus Banking Integration Gateway - Contract & E2E Tests",
+    "description": "Suite completa de validacao funcional, contratos JSON/XML, idempotencia, seguranca RFC 7807 e conciliacao Oracle.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "01 - Health Check & OpenAPI Contract",
+      "item": [
+        {
+          "name": "Health Check Readiness (Oracle + Legacy XML)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 200', () => pm.response.to.have.status(200));",
+                  "const json = pm.response.json();",
+                  "pm.test('Gateway status UP', () => pm.expect(json.status).to.eql('UP'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/q/health/ready"
+          }
+        },
+        {
+          "name": "Download OpenAPI 3.0 Specification",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Contem rotas versionadas /api/v1/settlements', () => {",
+                  "    pm.expect(pm.response.text()).to.include('/api/v1/settlements');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": "{{baseUrl}}/q/openapi"
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 - Fluxo de Liquidacao (JSON -> XML -> Oracle)",
+      "item": [
+        {
+          "name": "Criar Liquidacao com Sucesso (201 Created)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "const key = 'idem-' + pm.variables.replaceIn('{{$guid}}');",
+                  "pm.environment.set('lastIdempotencyKey', key);"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('Header X-Correlation-Id presente', () => pm.response.to.have.header('X-Correlation-Id'));",
+                  "const body = pm.response.json();",
+                  "pm.test('Contrato de resposta valido e status SETTLED', () => {",
+                  "    pm.expect(body.id).to.be.a('string');",
+                  "    pm.expect(body.status).to.eql('SETTLED');",
+                  "    pm.expect(body.clearingReasonCode).to.eql('ACCP');",
+                  "    pm.expect(body.idempotentReplay).to.eql(false);",
+                  "    pm.expect(body.generatedIso20022Xml).to.include('<FIToFICstmrCdtTrf>');",
+                  "});",
+                  "pm.environment.set('lastSettlementId', body.id);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "{{lastIdempotencyKey}}" },
+              { "key": "X-Correlation-Id", "value": "postman-{{$guid}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{
+  "externalReference": "CORE-TX-2026-0001",
+  "debtor": {
+    "ispb": "00000000",
+    "branch": "0001",
+    "accountNumber": "1234567"
+  },
+  "creditor": {
+    "ispb": "60701190",
+    "branch": "0432",
+    "accountNumber": "9876543"
+  },
+  "amount": 1500.00,
+  "currency": "BRL",
+  "settlementDate": "{{settlementDate}}"
+}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        },
+        {
+          "name": "Validar Idempotencia (200 OK sem Duplicidade)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 200 OK para replay idempotente', () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.test('Mesmo ID retornado com flag idempotentReplay=true', () => {",
+                  "    pm.expect(body.id).to.eql(pm.environment.get('lastSettlementId'));",
+                  "    pm.expect(body.idempotentReplay).to.eql(true);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "{{lastIdempotencyKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{
+  "externalReference": "CORE-TX-2026-0001",
+  "debtor": {
+    "ispb": "00000000",
+    "branch": "0001",
+    "accountNumber": "1234567"
+  },
+  "creditor": {
+    "ispb": "60701190",
+    "branch": "0432",
+    "accountNumber": "9876543"
+  },
+  "amount": 1500.00,
+  "currency": "BRL",
+  "settlementDate": "{{settlementDate}}"
+}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        },
+        {
+          "name": "Consultar Liquidacao Persistida por ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 200', () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.test('ID corresponde ao criado', () => pm.expect(body.id).to.eql(pm.environment.get('lastSettlementId')));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "url": "{{baseUrl}}/api/v1/settlements/{{lastSettlementId}}"
+          }
+        },
+        {
+          "name": "Rejeicao de Alcada no Legado XML (> R$ 50.000,00)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 201 (auditoria gravada com status REJECTED)', () => pm.response.to.have.status(201));",
+                  "const body = pm.response.json();",
+                  "pm.test('Retorno XML AM02 mapeado corretamente', () => {",
+                  "    pm.expect(body.status).to.eql('REJECTED');",
+                  "    pm.expect(body.clearingReasonCode).to.eql('AM02');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "idem-high-{{$guid}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{
+  "externalReference": "CORE-TX-2026-9999",
+  "debtor": {
+    "ispb": "00000000",
+    "branch": "0001",
+    "accountNumber": "1234567"
+  },
+  "creditor": {
+    "ispb": "60701190",
+    "branch": "0432",
+    "accountNumber": "9876543"
+  },
+  "amount": 75000.00,
+  "currency": "BRL",
+  "settlementDate": "{{settlementDate}}"
+}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 - Conciliacao Oracle & Seguranca / Erros RFC 7807",
+      "item": [
+        {
+          "name": "Consultar Divergencias de Conciliacao (Oracle SQL)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Retorna lista JSON de divergencias', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliation/divergences?date={{settlementDate}}&limit=50",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliation", "divergences"],
+              "query": [
+                { "key": "date", "value": "{{settlementDate}}" },
+                { "key": "limit", "value": "50" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Validar Bloqueio sem API Key (401 Unauthorized)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 401', () => pm.response.to.have.status(401));",
+                  "pm.test('Formato RFC 7807 valido', () => pm.expect(pm.response.json().status).to.eql(401));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/reconciliation/divergences"
+          }
+        },
+        {
+          "name": "Validar Erro de Contrato Payload Invalido (400 Bad Request)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('Contem lista de violations', () => pm.expect(pm.response.json().violations).to.be.an('array').that.is.not.empty);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "idem-invalid-{{$guid}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{
+  "externalReference": "",
+  "debtor": { "ispb": "123", "branch": "01", "accountNumber": "1" },
+  "creditor": { "ispb": "60701190", "branch": "0432", "accountNumber": "9876543" },
+  "amount": -10,
+  "currency": "REAL",
+  "settlementDate": "{{settlementDate}}"
+}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        }
+      ]
+    }
+  ]
+}

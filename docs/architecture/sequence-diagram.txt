@@ -1,0 +1,91 @@
+title Quarkus Banking Integration Gateway — Fluxos de Liquidacao (JSON/XML) e Conciliacao Oracle
+
+actor "Core Bancario\n(Cliente REST)" as Core
+participant "CorrelationId &\nApiKey Filters" as Filters
+participant "SettlementResource\n(Presentation)" as Resource
+participant "ProcessSettlementUseCase\n(Application)" as UseCase
+participant "OracleSettlementRepository\n(Infrastructure)" as Repo
+database "Oracle DB 23ai" as Oracle
+participant "XmlLegacyClearingAdapter\n(Infrastructure)" as XmlAdapter
+participant "Sistema Legado\n(XML ISO 20022)" as Legacy
+participant "Micrometer\nMetrics" as Metrics
+
+== 1. Submissao de Liquidacao Financeira (POST /api/v1/settlements) ==
+
+Core->Filters: POST /api/v1/settlements\nHeaders: X-API-Key, Idempotency-Key, X-Correlation-Id\nBody: CreateSettlementRequest (JSON)
+activate Filters
+Filters->Filters: Gera/propaga X-Correlation-Id no MDC\nValida X-API-Key
+alt API Key ausente ou invalida
+    Filters-->>Core: HTTP 401 Unauthorized (RFC 7807 ProblemDetails)
+else Autenticado com sucesso
+    Filters->Resource: Encaminha requisicao autenticada
+    deactivate Filters
+    activate Resource
+    Resource->Resource: Valida Bean Validation (@Valid) e Idempotency-Key
+    Resource->UseCase: execute(ProcessSettlementCommand)
+    activate UseCase
+
+    UseCase->Repo: findByIdempotencyKey(idempotencyKey)
+    activate Repo
+    Repo->Oracle: SELECT * FROM TB_SETTLEMENT_TRANSACTION\nWHERE IDEMPOTENCY_KEY = :key
+    Oracle-->>Repo: Resultado (Optional)
+    Repo-->>UseCase: Optional<SettlementTransaction>
+    deactivate Repo
+
+    alt Replay Idempotente Detectado (Registro ja existe)
+        UseCase->Metrics: recordIdempotencyHit()
+        UseCase-->>Resource: SettlementExecutionOutput(tx, idempotentReplay=true)
+        Resource-->>Core: HTTP 200 OK (SettlementResponse JSON + X-Correlation-Id)
+    else Nova Transacao
+        UseCase->UseCase: validateBusinessRules()\n(amount > 0 e debtor != creditor)
+        UseCase->Repo: save(tx [status=SENT_TO_CLEARING])
+        activate Repo
+        Repo->Oracle: MERGE INTO TB_SETTLEMENT_TRANSACTION
+        Oracle-->>Repo: PersistedEntity
+        Repo-->>UseCase: persistedInitial
+        deactivate Repo
+
+        UseCase->XmlAdapter: submitToClearing(persistedInitial)
+        activate XmlAdapter
+        XmlAdapter->XmlAdapter: Serializa para XML ISO 20022\n(<Document><FIToFICstmrCdtTrf>...)
+        XmlAdapter->Legacy: POST /legacy/clearing/iso20022/pacs008\nContent-Type: application/xml
+        activate Legacy
+        alt Valor <= R$ 50.000,00
+            Legacy-->>XmlAdapter: HTTP 200 OK\n<ClearingResponse><Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode>
+        else Valor > R$ 50.000,00 (Alcada Excedida)
+            Legacy-->>XmlAdapter: HTTP 422 Unprocessable Entity\n<ClearingResponse><Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>
+        end
+        deactivate Legacy
+        XmlAdapter-->>UseCase: ClearingExecutionResult(status, protocol, requestXml, responseXml)
+        deactivate XmlAdapter
+
+        UseCase->Repo: save(tx [SETTLED/REJECTED + XML CLOBs])
+        activate Repo
+        Repo->Oracle: UPDATE TB_SETTLEMENT_TRANSACTION\nSET STATUS, CLEARING_PROTOCOL, REQUEST_XML_PAYLOAD, RESPONSE_XML_PAYLOAD
+        Oracle-->>Repo: UpdatedEntity
+        Repo-->>UseCase: savedFinal
+        deactivate Repo
+
+        UseCase->Metrics: recordSettlementOutcome(status, durationMillis)
+        UseCase-->>Resource: SettlementExecutionOutput(savedFinal, idempotentReplay=false)
+        deactivate UseCase
+        Resource-->>Core: HTTP 201 Created (SettlementResponse JSON + X-Correlation-Id)
+        deactivate Resource
+    end
+end
+
+== 2. Conciliacao Contabil Oracle (GET /api/v1/reconciliation/divergences) ==
+
+Core->Filters: GET /api/v1/reconciliation/divergences?date=2026-12-07&limit=50\nHeader: X-API-Key
+activate Filters
+Filters->Resource: Autenticado
+deactivate Filters
+activate Resource
+Resource->Repo: findReconciliationDivergences(date, limit)
+activate Repo
+Repo->Oracle: Executa sql/find_reconciliation_divergences.sql\n(WITH PROCESSED_SUMMARY + FULL OUTER JOIN + FETCH FIRST :maxRows)
+Oracle-->>Repo: Linhas divergentes (NOT_RECEIVED_FROM_CORE, AMOUNT_MISMATCH, etc.)
+Repo-->>Resource: List<ReconciliationDivergence>
+deactivate Repo
+Resource-->>Core: HTTP 200 OK (List<ReconciliationDivergenceDto> JSON)
+deactivate Resource

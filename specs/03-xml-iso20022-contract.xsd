@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" elementFormDefault="qualified">
+
+    <!-- Contrato XML de Requisicao enviado ao Sistema Legado (POST /legacy/clearing/iso20022/pacs008) -->
+    <xs:element name="Document">
+        <xs:complexType>
+            <xs:sequence>
+                <xs:element name="FIToFICstmrCdtTrf">
+                    <xs:complexType>
+                        <xs:sequence>
+                            <xs:element name="CdtTrfTxInf">
+                                <xs:complexType>
+                                    <xs:sequence>
+                                        <xs:element name="EndToEndId" type="xs:string"/>
+                                        <xs:element name="Amt" type="xs:decimal"/>
+                                        <xs:element name="Ccy" type="xs:string"/>
+                                        <xs:element name="DbtrIspb" type="xs:string"/>
+                                        <xs:element name="DbtrAcct" type="xs:string"/>
+                                        <xs:element name="CdtrIspb" type="xs:string"/>
+                                        <xs:element name="CdtrAcct" type="xs:string"/>
+                                    </xs:sequence>
+                                </xs:complexType>
+                            </xs:element>
+                        </xs:sequence>
+                    </xs:complexType>
+                </xs:element>
+            </xs:sequence>
+        </xs:complexType>
+    </xs:element>
+
+    <!-- Contrato XML de Resposta retornado pelo Sistema Legado -->
+    <xs:element name="ClearingResponse">
+        <xs:complexType>
+            <xs:sequence>
+                <xs:element name="ProtocolId" type="xs:string" minOccurs="0"/>
+                <xs:element name="Status" type="xs:string"/>
+                <xs:element name="ReasonCode" type="xs:string" minOccurs="0"/>
+                <xs:element name="Message" type="xs:string" minOccurs="0"/>
+            </xs:sequence>
+        </xs:complexType>
+    </xs:element>
+
+</xs:schema>

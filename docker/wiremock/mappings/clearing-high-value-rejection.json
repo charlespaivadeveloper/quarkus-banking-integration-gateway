@@ -1,0 +1,24 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "url": "/legacy/clearing/iso20022/pacs008",
+    "headers": {
+      "Content-Type": {
+        "contains": "application/xml"
+      }
+    },
+    "bodyPatterns": [
+      {
+        "matchesXPath": "/Document/FIToFICstmrCdtTrf/CdtTrfTxInf[Amt > 50000.00]"
+      }
+    ]
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "Content-Type": "application/xml"
+    },
+    "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ClearingResponse><ProtocolId>REJ-{{randomValue length=10 type='ALPHANUMERIC' uppercase=true}}</ProtocolId><Status>REJECTED</Status><ReasonCode>AM02</ReasonCode><Message>Valor excede o limite de alcada automatica do canal legado (R$ 50.000,00)</Message></ClearingResponse>"
+  }
+}

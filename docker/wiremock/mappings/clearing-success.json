@@ -1,0 +1,24 @@
+{
+  "priority": 5,
+  "request": {
+    "method": "POST",
+    "url": "/legacy/clearing/iso20022/pacs008",
+    "headers": {
+      "Content-Type": {
+        "contains": "application/xml"
+      }
+    },
+    "bodyPatterns": [
+      {
+        "matchesXPath": "/Document/FIToFICstmrCdtTrf/CdtTrfTxInf[Amt <= 50000.00]"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/xml"
+    },
+    "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ClearingResponse><ProtocolId>CLR-{{randomValue length=12 type='ALPHANUMERIC' uppercase=true}}</ProtocolId><Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode><Message>Liquidacao compensada com sucesso no sistema legado</Message></ClearingResponse>"
+  }
+}
