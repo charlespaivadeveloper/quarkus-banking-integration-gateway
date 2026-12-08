@@ -21,7 +21,6 @@ public class OracleAndWireMockTestResource implements QuarkusTestResourceLifecyc
     @Override
     public Map<String, String> start() {
         oracleContainer = new OracleContainer("gvenzl/oracle-free:23-slim")
-                .withDatabaseName("FREEPDB1")
                 .withUsername("gateway_user")
                 .withPassword("GatewayUser2026");
         oracleContainer.start();
