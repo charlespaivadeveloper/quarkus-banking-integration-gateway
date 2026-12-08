@@ -44,7 +44,7 @@ sequenceDiagram
     participant Resource as SettlementResource (Presentation)
     participant UseCase as ProcessSettlementUseCase (Application)
     participant Repo as OracleSettlementRepository (Infra)
-    database Oracle as Oracle DB 23ai
+    participant Oracle as Oracle DB 23ai
     participant XmlAdapter as XmlLegacyClearingAdapter (Infra)
     participant Legacy as Sistema Legado (XML ISO 20022)
     participant Metrics as Micrometer Metrics
@@ -85,8 +85,9 @@ sequenceDiagram
             alt Valor <= R$ 50.000,00
                 Legacy-->>XmlAdapter: HTTP 200 OK (<Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode>)
             else Valor > R$ 50.000,00 (Alcada Excedida)
-                Legacy-->>-XmlAdapter: HTTP 422 (<Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>)
+                Legacy-->>XmlAdapter: HTTP 422 (<Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>)
             end
+            deactivate Legacy
 
             XmlAdapter-->>-UseCase: ClearingExecutionResult(status, protocol, requestXml, responseXml)
 
