@@ -4,6 +4,7 @@ build/
 out/
 !gradle/wrapper/gradle-wrapper.jar
 
+target/
 # IntelliJ IDEA
 .idea/
 *.iml

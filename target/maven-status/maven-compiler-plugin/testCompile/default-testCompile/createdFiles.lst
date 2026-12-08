@@ -1,8 +1,0 @@
-com\charlespaiva\gateway\stress\SettlementRampUpSimulation.class
-com\charlespaiva\gateway\stress\MixedWorkloadSimulation.class
-com\charlespaiva\gateway\stress\BaseSimulation.class
-com\charlespaiva\gateway\architecture\CleanArchitectureGuardrailTest.class
-com\charlespaiva\gateway\stress\SoakTestSimulation.class
-com\charlespaiva\gateway\integration\OracleAndWireMockTestResource.class
-com\charlespaiva\gateway\integration\SettlementIntegrationTest.class
-com\charlespaiva\gateway\stress\SpikeTestSimulation.class
