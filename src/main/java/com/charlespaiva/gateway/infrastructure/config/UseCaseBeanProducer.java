@@ -1,7 +1,7 @@
 package com.charlespaiva.gateway.infrastructure.config;
 
 import com.charlespaiva.gateway.application.gateway.GatewayMetricsRecorder;
-import com.charlespaiva.gateway.application.gateway.LegacyClearingGateway;
+import com.charlespaiva.gateway.application.gateway.SettlementOutboxRepository;
 import com.charlespaiva.gateway.application.gateway.SettlementRepository;
 import com.charlespaiva.gateway.application.usecase.ProcessSettlementUseCase;
 import com.charlespaiva.gateway.application.usecase.QuerySettlementUseCase;
@@ -15,9 +15,9 @@ public class UseCaseBeanProducer {
     @ApplicationScoped
     public ProcessSettlementUseCase processSettlementUseCase(
             SettlementRepository settlementRepository,
-            LegacyClearingGateway legacyClearingGateway,
+            SettlementOutboxRepository outboxRepository,
             GatewayMetricsRecorder metricsRecorder) {
-        return new ProcessSettlementUseCase(settlementRepository, legacyClearingGateway, metricsRecorder);
+        return new ProcessSettlementUseCase(settlementRepository, outboxRepository, metricsRecorder);
     }
 
     @Produces

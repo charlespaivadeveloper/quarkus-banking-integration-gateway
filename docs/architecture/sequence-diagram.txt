@@ -1,11 +1,13 @@
-title Quarkus Banking Integration Gateway — Fluxos de Liquidacao (JSON/XML) e Conciliacao Oracle
+title Quarkus Banking Integration Gateway — Outbox Pattern + Conciliacao Oracle
 
 actor "Core Bancario\n(Cliente REST)" as Core
 participant "CorrelationId &\nApiKey Filters" as Filters
 participant "SettlementResource\n(Presentation)" as Resource
 participant "ProcessSettlementUseCase\n(Application)" as UseCase
 participant "OracleSettlementRepository\n(Infrastructure)" as Repo
+participant "OracleSettlementOutboxRepository\n(Infrastructure)" as OutboxRepo
 database "Oracle DB 23ai" as Oracle
+participant "OutboxRelayJob\n(@Scheduled 5s)" as RelayJob
 participant "XmlLegacyClearingAdapter\n(Infrastructure)" as XmlAdapter
 participant "Sistema Legado\n(XML ISO 20022)" as Legacy
 participant "Micrometer\nMetrics" as Metrics
@@ -16,7 +18,7 @@ Core->Filters: POST /api/v1/settlements\nHeaders: X-API-Key, Idempotency-Key, X-
 activate Filters
 Filters->Filters: Gera/propaga X-Correlation-Id no MDC\nValida X-API-Key
 alt API Key ausente ou invalida
-    Filters-->>Core: HTTP 401 Unauthorized (RFC 7807 ProblemDetails)
+    Filters-->>Core: HTTP 401 Unauthorized (RFC 9457 ProblemDetails)
 else Autenticado com sucesso
     Filters->Resource: Encaminha requisicao autenticada
     deactivate Filters
@@ -35,46 +37,98 @@ else Autenticado com sucesso
     alt Replay Idempotente Detectado (Registro ja existe)
         UseCase->Metrics: recordIdempotencyHit()
         UseCase-->>Resource: SettlementExecutionOutput(tx, idempotentReplay=true)
-        Resource-->>Core: HTTP 200 OK (SettlementResponse JSON + X-Correlation-Id)
+        Resource-->>Core: HTTP 200 OK (SettlementResponse + Idempotent-Replayed: true + Location)
     else Nova Transacao
         UseCase->UseCase: validateBusinessRules()\n(amount > 0 e debtor != creditor)
-        UseCase->Repo: save(tx [status=SENT_TO_CLEARING])
+        UseCase->Repo: save(tx [status=RECEIVED])
         activate Repo
         Repo->Oracle: MERGE INTO TB_SETTLEMENT_TRANSACTION
         Oracle-->>Repo: PersistedEntity
-        Repo-->>UseCase: persistedInitial
+        Repo-->>UseCase: persisted
         deactivate Repo
 
-        UseCase->XmlAdapter: submitToClearing(persistedInitial)
-        activate XmlAdapter
-        XmlAdapter->XmlAdapter: Serializa para XML ISO 20022\n(<Document><FIToFICstmrCdtTrf>...)
-        XmlAdapter->Legacy: POST /legacy/clearing/iso20022/pacs008\nContent-Type: application/xml
-        activate Legacy
-        alt Valor <= R$ 50.000,00
-            Legacy-->>XmlAdapter: HTTP 200 OK\n<ClearingResponse><Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode>
-        else Valor > R$ 50.000,00 (Alcada Excedida)
-            Legacy-->>XmlAdapter: HTTP 422 Unprocessable Entity\n<ClearingResponse><Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>
-        end
-        deactivate Legacy
-        XmlAdapter-->>UseCase: ClearingExecutionResult(status, protocol, requestXml, responseXml)
-        deactivate XmlAdapter
+        UseCase->OutboxRepo: save(outbox [status=PENDING])
+        activate OutboxRepo
+        OutboxRepo->Oracle: INSERT INTO TB_SETTLEMENT_OUTBOX
+        Oracle-->>OutboxRepo: OutboxEntity
+        OutboxRepo-->>UseCase: SettlementOutbox
+        deactivate OutboxRepo
 
-        UseCase->Repo: save(tx [SETTLED/REJECTED + XML CLOBs])
-        activate Repo
-        Repo->Oracle: UPDATE TB_SETTLEMENT_TRANSACTION\nSET STATUS, CLEARING_PROTOCOL, REQUEST_XML_PAYLOAD, RESPONSE_XML_PAYLOAD
-        Oracle-->>Repo: UpdatedEntity
-        Repo-->>UseCase: savedFinal
-        deactivate Repo
-
-        UseCase->Metrics: recordSettlementOutcome(status, durationMillis)
-        UseCase-->>Resource: SettlementExecutionOutput(savedFinal, idempotentReplay=false)
+        UseCase-->>Resource: SettlementExecutionOutput(persisted, idempotentReplay=false)
         deactivate UseCase
-        Resource-->>Core: HTTP 201 Created (SettlementResponse JSON + X-Correlation-Id)
+        Resource-->>Core: HTTP 202 Accepted\n(SettlementResponse + Location + Retry-After: 5)
         deactivate Resource
     end
 end
 
-== 2. Conciliacao Contabil Oracle (GET /api/v1/reconciliation/divergences) ==
+== 2. Processamento Assincrono — OutboxRelayJob (@Scheduled every=5s) ==
+
+loop A cada 5 segundos
+    RelayJob->OutboxRepo: findPendingForRelay(10)
+    activate OutboxRepo
+    OutboxRepo->Oracle: SELECT FROM TB_SETTLEMENT_OUTBOX\nWHERE STATUS='PENDING' FETCH FIRST 10 ROWS ONLY
+    Oracle-->>OutboxRepo: List<SettlementOutbox>
+    OutboxRepo-->>RelayJob: pendingRecords
+    deactivate OutboxRepo
+
+    loop Para cada outbox record
+        RelayJob->OutboxRepo: markAsProcessing(outboxId)
+        RelayJob->Repo: findById(settlementId)
+        activate Repo
+        Repo->Oracle: SELECT * FROM TB_SETTLEMENT_TRANSACTION\nWHERE ID = :id
+        Oracle-->>Repo: SettlementTransactionEntity
+        Repo-->>RelayJob: SettlementTransaction
+        deactivate Repo
+
+        RelayJob->XmlAdapter: submitToClearing(tx)
+        activate XmlAdapter
+        note over XmlAdapter: @Timeout(10s) | @Retry(maxRetries=2, delay=500ms+jitter)\n@CircuitBreaker(threshold=50%, delay=30s, volumeThreshold=10)\n@Fallback(clearingFallback)
+        XmlAdapter->XmlAdapter: Serializa para XML ISO 20022\n(<Document><FIToFICstmrCdtTrf>...)
+        alt Legado disponivel
+            XmlAdapter->Legacy: POST /legacy/clearing/iso20022/pacs008\nContent-Type: application/xml
+            activate Legacy
+            alt Valor <= R$ 50.000,00
+                Legacy-->>XmlAdapter: HTTP 200 OK\n<Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode>
+            else Valor > R$ 50.000,00 (Alcada Excedida)
+                Legacy-->>XmlAdapter: HTTP 422\n<Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>
+            end
+            deactivate Legacy
+            XmlAdapter-->>RelayJob: ClearingExecutionResult(SETTLED/REJECTED)
+        else Legado inacessivel (5xx / timeout / circuit aberto)
+            note over XmlAdapter: @Retry esgotado ou CircuitBreakerOpenException\nclearingFallback() retorna INTEGRATION_ERROR
+            XmlAdapter-->>RelayJob: ClearingExecutionResult(INTEGRATION_ERROR, CB_OPEN)
+        end
+        deactivate XmlAdapter
+
+        RelayJob->Repo: save(tx [SETTLED/REJECTED/INTEGRATION_ERROR + XML CLOBs])
+        activate Repo
+        Repo->Oracle: UPDATE TB_SETTLEMENT_TRANSACTION\nSET STATUS, CLEARING_*, REQUEST/RESPONSE_XML_PAYLOAD
+        Oracle-->>Repo: UpdatedEntity
+        Repo-->>RelayJob: savedFinal
+        deactivate Repo
+
+        RelayJob->OutboxRepo: markAsProcessed(outboxId)
+        RelayJob->Metrics: recordSettlementOutcome(status, durationMillis)
+    end
+end
+
+== 3. Poll de Status Final (GET /api/v1/settlements/{id}) ==
+
+Core->Filters: GET /api/v1/settlements/{id}\nHeader: X-API-Key
+activate Filters
+Filters->Resource: Autenticado
+deactivate Filters
+activate Resource
+Resource->Repo: findById(id)
+activate Repo
+Repo->Oracle: SELECT * FROM TB_SETTLEMENT_TRANSACTION WHERE ID = :id
+Oracle-->>Repo: SettlementTransactionEntity
+Repo-->>Resource: Optional<SettlementTransaction>
+deactivate Repo
+Resource-->>Core: HTTP 200 OK\n(status: RECEIVED | SETTLED | REJECTED | INTEGRATION_ERROR)
+deactivate Resource
+
+== 4. Conciliacao Contabil Oracle (GET /api/v1/reconciliation/divergences) ==
 
 Core->Filters: GET /api/v1/reconciliation/divergences?date=2026-12-07&limit=50\nHeader: X-API-Key
 activate Filters

@@ -17,7 +17,7 @@ C4Container
 
     System_Boundary(gatewayBoundary, "Banking Integration Gateway") {
         Container(quarkusApi, "Quarkus Integration API", "Java 21, Quarkus 3.17, Lombok", "Clean Architecture (4 camadas): REST v1, traducao JSON <-> XML ISO 20022, idempotencia e observabilidade")
-        ContainerDb(oracleDb, "Oracle Database 23ai", "Oracle Free / Flyway", "TB_SETTLEMENT_TRANSACTION (XML CLOBs) e TB_CLEARING_EXPECTED_LEDGER")
+        ContainerDb(oracleDb, "Oracle Database 23ai", "Oracle Free / Flyway", "TB_SETTLEMENT_TRANSACTION (XML CLOBs), TB_SETTLEMENT_OUTBOX (Outbox Pattern) e TB_CLEARING_EXPECTED_LEDGER")
     }
 
     System_Ext(legacyClearing, "Sistema Legado Clearing", "Compensacao interbancaria via XML ISO 20022 (pacs.008)")
@@ -49,13 +49,13 @@ sequenceDiagram
     participant Legacy as Sistema Legado (XML ISO 20022)
     participant Metrics as Micrometer Metrics
 
-    Note over Core,Metrics: 1. Submissao de Liquidacao Financeira (POST /api/v1/settlements)
+    Note over Core,Metrics: 1. Submissao de Liquidacao Financeira (POST /api/v1/settlements) — Outbox Pattern
 
     Core->>+Filters: POST /api/v1/settlements (JSON + X-API-Key + Idempotency-Key)
     Filters->>Filters: Injeta X-Correlation-Id no MDC e valida X-API-Key
 
     alt API Key ausente ou invalida
-        Filters-->>Core: HTTP 401 Unauthorized (RFC 7807 ProblemDetails)
+        Filters-->>Core: HTTP 401 Unauthorized (RFC 9457 ProblemDetails)
     else Autenticado com sucesso
         Filters->>+Resource: Encaminha requisicao autenticada
         deactivate Filters
@@ -70,39 +70,61 @@ sequenceDiagram
         alt Replay Idempotente (Chave ja processada)
             UseCase->>Metrics: recordIdempotencyHit()
             UseCase-->>Resource: SettlementExecutionOutput(tx, idempotentReplay=true)
-            Resource-->>Core: HTTP 200 OK (JSON + X-Correlation-Id)
+            Resource-->>Core: HTTP 200 OK (JSON + Idempotent-Replayed: true + Location)
         else Nova Transacao
             UseCase->>UseCase: validateBusinessRules() (amount > 0 e debtor != creditor)
-            UseCase->>+Repo: save(tx [SENT_TO_CLEARING])
+            UseCase->>+Repo: save(tx [status=RECEIVED])
             Repo->>Oracle: MERGE INTO TB_SETTLEMENT_TRANSACTION
             Oracle-->>Repo: PersistedEntity
-            Repo-->>-UseCase: persistedInitial
+            Repo-->>-UseCase: persisted
 
-            UseCase->>+XmlAdapter: submitToClearing(persistedInitial)
-            XmlAdapter->>XmlAdapter: Serializa para XML ISO 20022 (<Document>...)
-            XmlAdapter->>+Legacy: POST /legacy/clearing/iso20022/pacs008 (application/xml)
+            UseCase->>+OutboxRepo: save(outbox [PENDING])
+            OutboxRepo->>Oracle: INSERT INTO TB_SETTLEMENT_OUTBOX
+            Oracle-->>OutboxRepo: OutboxEntity
+            OutboxRepo-->>-UseCase: SettlementOutbox
 
-            alt Valor <= R$ 50.000,00
-                Legacy-->>XmlAdapter: HTTP 200 OK (<Status>SETTLED</Status><ReasonCode>ACCP</ReasonCode>)
-            else Valor > R$ 50.000,00 (Alcada Excedida)
-                Legacy-->>XmlAdapter: HTTP 422 (<Status>REJECTED</Status><ReasonCode>AM02</ReasonCode>)
-            end
-            deactivate Legacy
-
-            XmlAdapter-->>-UseCase: ClearingExecutionResult(status, protocol, requestXml, responseXml)
-
-            UseCase->>+Repo: save(tx [SETTLED/REJECTED + XML CLOBs])
-            Repo->>Oracle: UPDATE TB_SETTLEMENT_TRANSACTION
-            Oracle-->>Repo: UpdatedEntity
-            Repo-->>-UseCase: savedFinal
-
-            UseCase->>Metrics: recordSettlementOutcome(status, durationMillis)
-            UseCase-->>-Resource: SettlementExecutionOutput(savedFinal, idempotentReplay=false)
-            Resource-->>Core: HTTP 201 Created (JSON + X-Correlation-Id)
+            UseCase-->>-Resource: SettlementExecutionOutput(persisted, idempotentReplay=false)
+            Resource-->>Core: HTTP 202 Accepted (JSON + Location + Retry-After: 5)
         end
     end
 
-    Note over Core,Metrics: 2. Conciliacao Contabil Oracle (GET /api/v1/reconciliation/divergences)
+    Note over Core,Metrics: 2. Processamento Assincrono — OutboxRelayJob (@Scheduled every=5s)
+
+    loop A cada 5 segundos
+        OutboxRelayJob->>+OutboxRepo: findPendingForRelay(10)
+        OutboxRepo->>Oracle: SELECT FROM TB_SETTLEMENT_OUTBOX WHERE STATUS='PENDING'
+        Oracle-->>OutboxRepo: List<SettlementOutbox>
+        OutboxRepo-->>-OutboxRelayJob: pendingRecords
+
+        loop Para cada outbox record pendente
+            OutboxRelayJob->>OutboxRepo: markAsProcessing(outboxId)
+            OutboxRelayJob->>+Repo: findById(settlementId)
+            Repo-->>-OutboxRelayJob: SettlementTransaction
+
+            OutboxRelayJob->>+XmlAdapter: submitToClearing(tx)
+            Note over XmlAdapter: @Timeout(10s) @Retry(2x, 500ms+jitter)<br/>@CircuitBreaker(50% threshold, delay=30s)<br/>@Fallback(clearingFallback)
+
+            alt Legado disponivel
+                XmlAdapter->>+Legacy: POST /legacy/clearing/iso20022/pacs008 (application/xml)
+                alt Valor <= R$ 50.000,00
+                    Legacy-->>XmlAdapter: HTTP 200 OK (SETTLED / ACCP)
+                else Valor > R$ 50.000,00
+                    Legacy-->>XmlAdapter: HTTP 422 (REJECTED / AM02)
+                end
+                deactivate Legacy
+                XmlAdapter-->>-OutboxRelayJob: ClearingExecutionResult(SETTLED/REJECTED)
+            else Legado inacessivel
+                Note over XmlAdapter: clearingFallback() — INTEGRATION_ERROR
+                XmlAdapter-->>-OutboxRelayJob: ClearingExecutionResult(INTEGRATION_ERROR, CB_OPEN)
+            end
+
+            OutboxRelayJob->>Repo: save(tx [SETTLED/REJECTED/INTEGRATION_ERROR + XML CLOBs])
+            OutboxRelayJob->>OutboxRepo: markAsProcessed(outboxId)
+            OutboxRelayJob->>Metrics: recordSettlementOutcome(status, durationMillis)
+        end
+    end
+
+    Note over Core,Metrics: 3. Conciliacao Contabil Oracle (GET /api/v1/reconciliation/divergences)
 
     Core->>+Filters: GET /api/v1/reconciliation/divergences?date=2026-12-07
     Filters->>+Resource: Autenticado

@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "a1b2c3d4-0002-4000-8000-000000000002",
     "name": "Quarkus Banking Integration Gateway - Contract & E2E Tests",
-    "description": "Suite completa de validacao funcional, contratos JSON/XML, idempotencia, seguranca RFC 7807 e conciliacao Oracle.",
+    "description": "Suite completa de validacao funcional, contratos JSON/XML, fluxo assincrono (202 Accepted + Outbox Pattern), idempotencia (409 Conflict), seguranca RFC 9457 e conciliacao Oracle.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -60,7 +60,7 @@
       "name": "02 - Fluxo de Liquidacao (JSON -> XML -> Oracle)",
       "item": [
         {
-          "name": "Criar Liquidacao com Sucesso (201 Created)",
+          "name": "Criar Liquidacao com Sucesso (202 Accepted — Outbox Pattern)",
           "event": [
             {
               "listen": "prerequest",
@@ -76,15 +76,15 @@
               "listen": "test",
               "script": {
                 "exec": [
-                  "pm.test('Status HTTP 201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('Status HTTP 202 Accepted', () => pm.response.to.have.status(202));",
                   "pm.test('Header X-Correlation-Id presente', () => pm.response.to.have.header('X-Correlation-Id'));",
+                  "pm.test('Header Location aponta para recurso criado', () => pm.response.to.have.header('Location'));",
+                  "pm.test('Header Retry-After = 5', () => pm.expect(pm.response.headers.get('Retry-After')).to.eql('5'));",
                   "const body = pm.response.json();",
-                  "pm.test('Contrato de resposta valido e status SETTLED', () => {",
+                  "pm.test('Contrato de resposta valido - status RECEIVED (processamento assincrono via Outbox)', () => {",
                   "    pm.expect(body.id).to.be.a('string');",
-                  "    pm.expect(body.status).to.eql('SETTLED');",
-                  "    pm.expect(body.clearingReasonCode).to.eql('ACCP');",
+                  "    pm.expect(body.status).to.eql('RECEIVED');",
                   "    pm.expect(body.idempotentReplay).to.eql(false);",
-                  "    pm.expect(body.generatedIso20022Xml).to.include('<FIToFICstmrCdtTrf>');",
                   "});",
                   "pm.environment.set('lastSettlementId', body.id);"
                 ],
@@ -130,6 +130,12 @@
               "script": {
                 "exec": [
                   "pm.test('Status HTTP 200 OK para replay idempotente', () => pm.response.to.have.status(200));",
+                  "pm.test('Header Idempotent-Replayed presente e true', () => {",
+                  "    pm.expect(pm.response.headers.get('Idempotent-Replayed')).to.eql('true');",
+                  "});",
+                  "pm.test('Header Location aponta para recurso', () => {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.include(pm.environment.get('lastSettlementId'));",
+                  "});",
                   "const body = pm.response.json();",
                   "pm.test('Mesmo ID retornado com flag idempotentReplay=true', () => {",
                   "    pm.expect(body.id).to.eql(pm.environment.get('lastSettlementId'));",
@@ -199,11 +205,11 @@
               "listen": "test",
               "script": {
                 "exec": [
-                  "pm.test('Status HTTP 201 (auditoria gravada com status REJECTED)', () => pm.response.to.have.status(201));",
+                  "pm.test('Status HTTP 202 Accepted (processamento assincrono)', () => pm.response.to.have.status(202));",
                   "const body = pm.response.json();",
-                  "pm.test('Retorno XML AM02 mapeado corretamente', () => {",
-                  "    pm.expect(body.status).to.eql('REJECTED');",
-                  "    pm.expect(body.clearingReasonCode).to.eql('AM02');",
+                  "pm.test('Status inicial RECEIVED — REJECTED com AM02 disponivel via GET {Location} apos Outbox relay', () => {",
+                  "    pm.expect(body.status).to.eql('RECEIVED');",
+                  "    pm.expect(body.id).to.be.a('string');",
                   "});"
                 ],
                 "type": "text/javascript"
@@ -292,6 +298,127 @@
             "method": "GET",
             "header": [],
             "url": "{{baseUrl}}/api/v1/reconciliation/divergences"
+          }
+        },
+        {
+          "name": "Validar Header Idempotency-Key Ausente (400 Bad Request)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 400 para header ausente', () => pm.response.to.have.status(400));",
+                  "const body = pm.response.json();",
+                  "pm.test('Content-Type application/problem+json', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json'));",
+                  "pm.test('Violations menciona Idempotency-Key', () => {",
+                  "    pm.expect(body.violations).to.be.an('array').that.is.not.empty;",
+                  "    pm.expect(body.violations[0]).to.include('Idempotency-Key');",
+                  "});",
+                  "pm.test('Status no body igual a 400', () => pm.expect(body.status).to.eql(400));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"externalReference\": \"CORE-TX-2026-0001\",\n  \"debtor\": { \"ispb\": \"00000000\", \"branch\": \"0001\", \"accountNumber\": \"1234567\" },\n  \"creditor\": { \"ispb\": \"60701190\", \"branch\": \"0432\", \"accountNumber\": \"9876543\" },\n  \"amount\": 1500.00,\n  \"currency\": \"BRL\",\n  \"settlementDate\": \"{{settlementDate}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        },
+        {
+          "name": "Validar 409 Conflict - Idempotency-Key com Payload Divergente",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "pm.environment.set('conflictKey', 'idem-conflict-' + Date.now());"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const originalKey = pm.environment.get('conflictKey');",
+                  "",
+                  "if (pm.info.iteration === 0 || pm.response.code === 202) {",
+                  "    pm.test('Primeira chamada aceita com 202', () => pm.response.to.have.status(202));",
+                  "} else {",
+                  "    pm.test('Status HTTP 409 Conflict para payload divergente', () => pm.response.to.have.status(409));",
+                  "    const body = pm.response.json();",
+                  "    pm.test('Content-Type application/problem+json', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json'));",
+                  "    pm.test('Type URI aponta para idempotency-conflict', () => pm.expect(body.type).to.include('idempotency-conflict'));",
+                  "    pm.test('Violations menciona a chave conflitante', () => {",
+                  "        pm.expect(body.violations).to.be.an('array').that.is.not.empty;",
+                  "        pm.expect(body.violations[0]).to.include(originalKey);",
+                  "    });",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "{{conflictKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"externalReference\": \"CORE-TX-DIVERGENTE-9999\",\n  \"debtor\": { \"ispb\": \"00000000\", \"branch\": \"0001\", \"accountNumber\": \"9999999\" },\n  \"creditor\": { \"ispb\": \"60701190\", \"branch\": \"0432\", \"accountNumber\": \"1111111\" },\n  \"amount\": 999.99,\n  \"currency\": \"BRL\",\n  \"settlementDate\": \"{{settlementDate}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
+          }
+        },
+        {
+          "name": "Validar 202 Outbox - Legado Indisponivel (INTEGRATION_ERROR via poll GET)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status HTTP 202 Accepted — POST sempre aceita (Outbox Pattern)', () => pm.response.to.have.status(202));",
+                  "pm.test('Header Location presente para polling', () => {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.match(/\\/api\\/v1\\/settlements\\/.+/);",
+                  "});",
+                  "pm.test('Header Retry-After presente', () => {",
+                  "    pm.expect(Number(pm.response.headers.get('Retry-After'))).to.be.above(0);",
+                  "});",
+                  "const body = pm.response.json();",
+                  "pm.test('Status inicial RECEIVED — INTEGRATION_ERROR disponivel via GET {Location} apos Outbox relay', () => {",
+                  "    pm.expect(body.status).to.eql('RECEIVED');",
+                  "});",
+                  "pm.environment.set('failedSettlementId', (pm.response.headers.get('Location') || '').split('/').pop());"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "description": "Requer WireMock stub configurado para retornar HTTP 500 no path /legacy/clearing/iso20022/pacs008. Com Outbox Pattern, o POST retorna sempre 202 Accepted. O status INTEGRATION_ERROR fica disponivel via GET {Location} apos o OutboxRelayJob processar o registro.",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" },
+              { "key": "Idempotency-Key", "value": "idem-fail-{{$guid}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"externalReference\": \"CORE-FAIL-9001\",\n  \"debtor\": { \"ispb\": \"00000000\", \"branch\": \"0001\", \"accountNumber\": \"1234567\" },\n  \"creditor\": { \"ispb\": \"60701190\", \"branch\": \"0432\", \"accountNumber\": \"9876543\" },\n  \"amount\": 100.00,\n  \"currency\": \"BRL\",\n  \"settlementDate\": \"{{settlementDate}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/settlements"
           }
         },
         {

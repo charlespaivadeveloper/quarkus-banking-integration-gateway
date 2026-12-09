@@ -1,9 +1,12 @@
 package com.charlespaiva.gateway.application.usecase;
 
 import com.charlespaiva.gateway.application.gateway.GatewayMetricsRecorder;
-import com.charlespaiva.gateway.application.gateway.LegacyClearingGateway;
+import com.charlespaiva.gateway.application.gateway.SettlementOutboxRepository;
 import com.charlespaiva.gateway.application.gateway.SettlementRepository;
 import com.charlespaiva.gateway.domain.exception.DomainBusinessException;
+import com.charlespaiva.gateway.domain.exception.IdempotencyConflictException;
+import com.charlespaiva.gateway.domain.model.OutboxStatus;
+import com.charlespaiva.gateway.domain.model.SettlementOutbox;
 import com.charlespaiva.gateway.domain.model.SettlementStatus;
 import com.charlespaiva.gateway.domain.model.SettlementTransaction;
 import lombok.RequiredArgsConstructor;
@@ -17,57 +20,61 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class ProcessSettlementUseCase {
     private final SettlementRepository settlementRepository;
-    private final LegacyClearingGateway legacyClearingGateway;
+    private final SettlementOutboxRepository outboxRepository;
     private final GatewayMetricsRecorder metricsRecorder;
 
     public SettlementExecutionOutput execute(ProcessSettlementCommand command) {
-        long startNanos = System.nanoTime();
-
         Optional<SettlementTransaction> existing = settlementRepository.findByIdempotencyKey(command.getIdempotencyKey());
         if (existing.isPresent()) {
+            SettlementTransaction tx = existing.get();
+            if (!isPayloadEquivalent(tx, command)) {
+                throw new IdempotencyConflictException(command.getIdempotencyKey());
+            }
             metricsRecorder.recordIdempotencyHit();
-            return new SettlementExecutionOutput(existing.get(), true);
+            return new SettlementExecutionOutput(tx, true);
         }
 
         validateBusinessRules(command);
 
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        UUID settlementId = UUID.randomUUID();
+
         SettlementTransaction initialTransaction = SettlementTransaction.builder()
-                .id(UUID.randomUUID())
+                .id(settlementId)
                 .idempotencyKey(command.getIdempotencyKey())
                 .externalReference(command.getExternalReference())
                 .debtor(command.getDebtor())
                 .creditor(command.getCreditor())
                 .amount(command.getAmount())
                 .currency(command.getCurrency())
-                .status(SettlementStatus.SENT_TO_CLEARING)
+                .status(SettlementStatus.RECEIVED)
                 .correlationId(command.getCorrelationId())
                 .settlementDate(command.getSettlementDate())
                 .createdAt(now)
                 .updatedAt(now)
                 .build();
 
-        SettlementTransaction persistedInitial = settlementRepository.save(initialTransaction);
+        SettlementTransaction persisted = settlementRepository.save(initialTransaction);
 
-        LegacyClearingGateway.ClearingExecutionResult clearingResult =
-                legacyClearingGateway.submitToClearing(persistedInitial);
+        outboxRepository.save(SettlementOutbox.builder()
+                .id(UUID.randomUUID())
+                .settlementId(persisted.getId())
+                .status(OutboxStatus.PENDING)
+                .retries(0)
+                .createdAt(now)
+                .updatedAt(now)
+                .build());
 
-        SettlementTransaction finalized = persistedInitial.toBuilder()
-                .status(clearingResult.status())
-                .clearingProtocol(clearingResult.protocolId())
-                .clearingReasonCode(clearingResult.reasonCode())
-                .clearingMessage(clearingResult.message())
-                .requestXmlPayload(clearingResult.requestXml())
-                .responseXmlPayload(clearingResult.responseXml())
-                .updatedAt(OffsetDateTime.now(ZoneOffset.UTC))
-                .build();
+        return new SettlementExecutionOutput(persisted, false);
+    }
 
-        SettlementTransaction savedFinal = settlementRepository.save(finalized);
-
-        long durationMillis = (System.nanoTime() - startNanos) / 1_000_000L;
-        metricsRecorder.recordSettlementOutcome(savedFinal.getStatus(), durationMillis);
-
-        return new SettlementExecutionOutput(savedFinal, false);
+    private boolean isPayloadEquivalent(SettlementTransaction tx, ProcessSettlementCommand command) {
+        return tx.getExternalReference().equals(command.getExternalReference())
+                && tx.getAmount().compareTo(command.getAmount()) == 0
+                && tx.getDebtor().getIspb().equals(command.getDebtor().getIspb())
+                && tx.getDebtor().getAccountNumber().equals(command.getDebtor().getAccountNumber())
+                && tx.getCreditor().getIspb().equals(command.getCreditor().getIspb())
+                && tx.getCreditor().getAccountNumber().equals(command.getCreditor().getAccountNumber());
     }
 
     private void validateBusinessRules(ProcessSettlementCommand command) {

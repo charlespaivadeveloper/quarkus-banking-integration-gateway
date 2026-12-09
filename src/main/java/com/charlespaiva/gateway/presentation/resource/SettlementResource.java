@@ -3,7 +3,6 @@ package com.charlespaiva.gateway.presentation.resource;
 import com.charlespaiva.gateway.application.usecase.ProcessSettlementCommand;
 import com.charlespaiva.gateway.application.usecase.ProcessSettlementUseCase;
 import com.charlespaiva.gateway.application.usecase.QuerySettlementUseCase;
-import com.charlespaiva.gateway.domain.exception.DomainBusinessException;
 import com.charlespaiva.gateway.domain.model.BankAccount;
 import com.charlespaiva.gateway.domain.model.SettlementTransaction;
 import com.charlespaiva.gateway.infrastructure.observability.CorrelationIdFilter;
@@ -22,8 +21,10 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import lombok.RequiredArgsConstructor;
 import org.eclipse.microprofile.openapi.annotations.Operation;
 import org.eclipse.microprofile.openapi.annotations.enums.ParameterIn;
@@ -35,7 +36,6 @@ import org.eclipse.microprofile.openapi.annotations.responses.APIResponses;
 import org.eclipse.microprofile.openapi.annotations.tags.Tag;
 import org.jboss.logging.MDC;
 
-import java.net.URI;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
@@ -46,8 +46,13 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class SettlementResource {
 
+    private static final String PROBLEM_JSON = "application/problem+json";
+
     private final ProcessSettlementUseCase processSettlementUseCase;
     private final QuerySettlementUseCase querySettlementUseCase;
+
+    @Context
+    UriInfo uriInfo;
 
     @POST
     @Path("/settlements")
@@ -58,8 +63,8 @@ public class SettlementResource {
     )
     @APIResponses({
             @APIResponse(
-                    responseCode = "201",
-                    description = "Transacao processada e registrada com sucesso",
+                    responseCode = "202",
+                    description = "Liquidacao aceita para processamento assincrono; aguarde o status final via GET {Location}",
                     content = @Content(schema = @Schema(implementation = SettlementResponseDto.class))
             ),
             @APIResponse(
@@ -69,18 +74,23 @@ public class SettlementResource {
             ),
             @APIResponse(
                     responseCode = "400",
-                    description = "Payload JSON malformado ou falha de validacao de contrato",
-                    content = @Content(schema = @Schema(implementation = ProblemDetailsDto.class))
+                    description = "Payload JSON malformado, header obrigatorio ausente ou falha de validacao de contrato",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetailsDto.class))
             ),
             @APIResponse(
                     responseCode = "401",
                     description = "API Key ausente ou invalida",
-                    content = @Content(schema = @Schema(implementation = ProblemDetailsDto.class))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetailsDto.class))
+            ),
+            @APIResponse(
+                    responseCode = "409",
+                    description = "Chave de idempotencia ja utilizada com payload diferente",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetailsDto.class))
             ),
             @APIResponse(
                     responseCode = "422",
                     description = "Violacao de regra de negocio bancaria",
-                    content = @Content(schema = @Schema(implementation = ProblemDetailsDto.class))
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetailsDto.class))
             )
     })
     public Response createSettlement(
@@ -94,11 +104,21 @@ public class SettlementResource {
             @HeaderParam("Idempotency-Key") String idempotencyKey,
             @Valid @NotNull CreateSettlementRequestDto request) {
 
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            throw new DomainBusinessException("MISSING_IDEMPOTENCY_KEY", "O header Idempotency-Key e obrigatorio para operacoes de liquidacao.");
-        }
-
         String correlationId = String.valueOf(MDC.get(CorrelationIdFilter.MDC_KEY));
+
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return Response.status(400)
+                    .type(PROBLEM_JSON)
+                    .entity(ProblemDetailsDto.of(
+                            "https://api.charlespaiva.dev/problems/missing-required-header",
+                            "Header Obrigatorio Ausente",
+                            400,
+                            "O header Idempotency-Key e obrigatorio para operacoes de liquidacao.",
+                            uriInfo.getPath(),
+                            correlationId,
+                            List.of("Idempotency-Key: header obrigatorio ausente ou em branco")
+                    )).build();
+        }
 
         ProcessSettlementCommand command = ProcessSettlementCommand.builder()
                 .idempotencyKey(idempotencyKey.trim())
@@ -123,10 +143,15 @@ public class SettlementResource {
         SettlementResponseDto responseDto = SettlementResponseDto.fromDomain(output.transaction(), output.idempotentReplay());
 
         if (output.idempotentReplay()) {
-            return Response.ok(responseDto).build();
+            return Response.ok(responseDto)
+                    .header("Location", "/api/v1/settlements/" + responseDto.id())
+                    .header("Idempotent-Replayed", "true")
+                    .build();
         }
 
-        return Response.created(URI.create("/api/v1/settlements/" + responseDto.id()))
+        return Response.status(202)
+                .header("Location", "/api/v1/settlements/" + responseDto.id())
+                .header("Retry-After", "5")
                 .entity(responseDto)
                 .build();
     }
@@ -146,8 +171,8 @@ public class SettlementResource {
             ),
             @APIResponse(
                     responseCode = "404",
-                    description = "Transacao nao encontrada",
-                    content = @Content(schema = @Schema(implementation = ProblemDetailsDto.class))
+                    description = "Transacao nao encontrada para o ID informado",
+                    content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetailsDto.class))
             )
     })
     public Response getSettlementById(
